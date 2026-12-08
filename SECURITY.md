@@ -22,14 +22,15 @@ We will acknowledge receipt promptly and work with you on a coordinated remediat
 
 `sshcast-operator` acts as the offline/out-of-band user certificate signing authority for a swarm of autonomous `sshcast-server` coordinators:
 
-- **Root of Trust (`SSHCAST_OPERATOR_KEY`)**: The Ed25519 operator private key (`sc_op_priv_<64-hex>`) signs `UserCert` (`sc_cert_...`) tokens binding user root public keys (`sc_pub_...`) to user IDs and optional expiration timestamps.
-- **Swarm-Wide Authority**: Every `sshcast-server` configured with `trusted_operator_pubkeys = ["sc_op_pub_..."]` verifies `UserCert` signatures locally without contacting `sshcast-operator` or a central database. Anyone who obtains `SSHCAST_OPERATOR_KEY` can mint valid `UserCert` tokens accepted across the entire swarm.
+- **Root of Trust (`SSHCAST_OPERATOR_KEY`)**: New deployments generate a Protocol v2 hybrid **ECDSA P-384 + ML-DSA-65** operator private key (`sc_op_priv2_<base64>`). It signs `UserCert` (`sc_cert_...`) tokens binding user root public keys (`sc_pub2_...`, or legacy `sc_pub_...` when `allow_legacy_ed25519 = true`) to user IDs and optional expiration timestamps. During Phase 2 migration, `SSHCAST_OPERATOR_LEGACY_KEY` (`sc_op_priv_<64-hex>`) may also be configured alongside `sc_op_priv2_...` to sign legacy v1 `UserCert` tokens while `allow_legacy_ed25519 = true`.
+- **Swarm-Wide Authority**: Every `sshcast-server` configured with `trusted_operator_pubkeys = ["sc_op_pub2_..."]` verifies `UserCert` signatures locally without contacting `sshcast-operator` or a central database. Anyone who obtains `SSHCAST_OPERATOR_KEY` can mint valid `UserCert` tokens accepted across the entire swarm.
 - **Storage & File Permissions**:
   - Store `SSHCAST_OPERATOR_KEY` in `/etc/sysconfig/sshcast-operator` with `0600` (`root:root`) permissions (initialized via `sshcast-operator --init-sysconfig /etc/sysconfig/sshcast-operator` or `sshcast-operator --keygen`).
   - Under systemd, `sshcast-operator.service` reads `/etc/sysconfig/sshcast-operator` via `EnvironmentFile=` while dropping privileges (`DynamicUser=yes`, `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `ConfigurationDirectory=sshcast::ro`).
-- **Lifetime & Key Rotation**:
+- **Lifetime, Rotation & Legacy Sunset**:
   - Prefer bounded certificate lifetimes (`default_expires_days = 365` by default; avoid `0` / non-expiring certificates unless operationally required).
-  - Because coordinators verify certificates autonomously, revoking a compromised operator key requires removing its `sc_op_pub_...` entry from `trusted_operator_pubkeys` on every `sshcast-server` node and issuing new `UserCert` tokens from a newly generated operator key.
+  - Because coordinators verify certificates autonomously, revoking a compromised operator key requires removing its `sc_op_pub2_...` (or legacy `sc_op_pub_...`) entry from `trusted_operator_pubkeys` on every `sshcast-server` node and issuing new `UserCert` tokens from a newly generated operator key.
+  - Set `allow_legacy_ed25519 = false` (or pass `--no-allow-legacy-ed25519`) to enter Phase 3 strict v2-only mode and reject legacy v1 Ed25519/X25519 keys, renewals, and pairing requests.
 
 ## `/console/` Isolation Model
 
