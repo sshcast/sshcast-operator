@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           sshcast-operator
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        Operator Console & User Key Signing Authority for Sshcast Swarm
 License:        MIT OR Apache-2.0
@@ -71,6 +71,9 @@ install -D -m 0600 systemd/sshcast-operator.sysconfig %{buildroot}%{_sysconfdir}
 %attr(0600,root,root) %config(noreplace) %{_sysconfdir}/sysconfig/sshcast-operator
 
 %changelog
+* Tue Dec 08 2026 Paul Komkoff <i@stingr.net> - 0.2.1-1
+- Lower minimum Go version to 1.26.0 (via cloudflare/circl ML-DSA-65 in sshcast-proto v0.2.1) for Fedora Copr compatibility
+
 * Tue Dec 08 2026 Paul Komkoff <i@stingr.net> - 0.2.0-1
 - Migrate operator CA signing, pairing validation, and migration policy to Protocol v2 hybrid ECDSA P-384 + ML-DSA-65 / ECDH P-384 + ML-KEM-768 with Phase 2 dual-accept (allow_legacy_ed25519)
 
