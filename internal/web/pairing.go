@@ -4,7 +4,6 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +18,33 @@ import (
 	"stingr.net/go/sshcast-proto/pkg/auth"
 )
 
-const pairingRequestTTL = 5 * time.Minute
+const (
+	pairingRequestTTL       = 5 * time.Minute
+	pairingKemTagV2         = 0x02
+	v2RequesterPairingEphSz = 1 + 97 + 1184 // 1282: [0x02 || P-384 SEC1 || ML-KEM-768 ek]
+	v2ApproverPairingEphSz  = 1 + 97 + 1088 // 1186: [0x02 || P-384 SEC1 || ML-KEM-768 ct]
+)
+
+func isValidRequesterPairingEph(b []byte, allowLegacy bool) bool {
+	if len(b) == v2RequesterPairingEphSz && b[0] == pairingKemTagV2 && b[1] == 0x04 {
+		return true
+	}
+	return allowLegacy && len(b) == 32
+}
+
+func isValidApproverPairingEph(b []byte, allowLegacy bool) bool {
+	if len(b) == v2ApproverPairingEphSz && b[0] == pairingKemTagV2 && b[1] == 0x04 {
+		return true
+	}
+	return allowLegacy && len(b) == 32
+}
+
+func isValidPairingSignature(b []byte, allowLegacy bool) bool {
+	if len(b) == auth.V2SigSize && b[0] == auth.AlgHybridP384MlDsa65 {
+		return true
+	}
+	return allowLegacy && len(b) == 64
+}
 
 type recoveryVaultParamsJSON struct {
 	LogN int `json:"log_n"`
@@ -102,6 +127,13 @@ func (s *ConsoleServer) authenticateNodeRequest(
 	}
 
 	grant := clonedAuth.GetGrant()
+	if !s.cfg.AllowLegacyEd25519 && (auth.IsLegacyEd25519Pubkey(grant.GetUserPubkey()) || auth.IsLegacyEd25519Pubkey(grant.GetNodePubkey())) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"error": "legacy v1 Ed25519 keys are disabled; upgrade to Protocol v2 hybrid keys",
+		})
+		return db.User{}, nil, time.Time{}, false
+	}
 	if requiredRole != sshcastv1.NodeRole_NODE_ROLE_UNSPECIFIED && grant.GetRole() != requiredRole {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"ok":    false,
@@ -110,8 +142,15 @@ func (s *ConsoleServer) authenticateNodeRequest(
 		return db.User{}, nil, time.Time{}, false
 	}
 
-	userPubHex := "sc_pub_" + hex.EncodeToString(grant.GetUserPubkey())
-	user, err := s.queries.GetUserByPubkey(r.Context(), userPubHex)
+	userPubToken, err := auth.FormatUserPubKeyToken(grant.GetUserPubkey())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": "invalid user_pubkey in grant",
+		})
+		return db.User{}, nil, time.Time{}, false
+	}
+	user, err := s.queries.GetUserByPubkey(r.Context(), userPubToken)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSON(w, http.StatusForbidden, map[string]any{
@@ -141,7 +180,7 @@ func (s *ConsoleServer) authenticateNodeRequest(
 }
 
 func validateRecoveryVaultJSON(v *recoveryVaultJSON) (string, error) {
-	if v.Version != 1 {
+	if v.Version != 1 && v.Version != 2 {
 		return "", fmt.Errorf("unsupported vault version %d", v.Version)
 	}
 	if strings.TrimSpace(v.KdfAlg) != "scrypt" {
@@ -513,18 +552,28 @@ func (s *ConsoleServer) handlePairingRespond(w http.ResponseWriter, r *http.Requ
 
 	if body.Approved {
 		ephPub, err := decodeBase64Flexible(body.ApproverEphX25519PubB64)
-		if err != nil || len(ephPub) != 32 {
+		if err != nil || !isValidApproverPairingEph(ephPub, s.cfg.AllowLegacyEd25519) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"ok":    false,
-				"error": "invalid approver_eph_x25519_pub_b64 (expected 32 bytes)",
+				"error": "invalid approver_eph_x25519_pub_b64 (expected 1186-byte v2 P-384+ML-KEM-768 or 32-byte legacy X25519 blob)",
 			})
 			return
 		}
+		if reqEphBytes, reqErr := decodeBase64Flexible(req.EphX25519PubB64); reqErr == nil {
+			if (len(reqEphBytes) == v2RequesterPairingEphSz && len(ephPub) != v2ApproverPairingEphSz) ||
+				(len(reqEphBytes) == 32 && len(ephPub) != 32) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"ok":    false,
+					"error": "approver ephemeral KEM version does not match requester ephemeral key",
+				})
+				return
+			}
+		}
 		sig, err := decodeBase64Flexible(body.ApproverSignatureB64)
-		if err != nil || len(sig) != 64 {
+		if err != nil || !isValidPairingSignature(sig, s.cfg.AllowLegacyEd25519) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"ok":    false,
-				"error": "invalid approver_signature_b64 (expected 64 bytes)",
+				"error": "invalid approver_signature_b64 (expected 3406-byte v2 hybrid or 64-byte legacy Ed25519 signature)",
 			})
 			return
 		}
@@ -537,10 +586,10 @@ func (s *ConsoleServer) handlePairingRespond(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		ct, err := decodeBase64Flexible(body.EncryptedHandoffB64)
-		if err != nil || len(ct) < 16 || len(ct) > 32768 {
+		if err != nil || len(ct) < 16 || len(ct) > 131072 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"ok":    false,
-				"error": "invalid encrypted_handoff_b64 (expected 16..32768 bytes)",
+				"error": "invalid encrypted_handoff_b64 (expected 16..131072 bytes)",
 			})
 			return
 		}
@@ -781,6 +830,13 @@ func (s *ConsoleServer) handleEnrollReplace(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"ok":    false,
 			"error": err.Error(),
+		})
+		return
+	}
+	if auth.IsLegacyEd25519Pubkey(newPubBytes) && !s.cfg.AllowLegacyEd25519 {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"error": "legacy v1 Ed25519 keys are disabled; upgrade to Protocol v2 hybrid keys",
 		})
 		return
 	}

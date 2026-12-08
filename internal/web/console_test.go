@@ -2,10 +2,8 @@ package web
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -49,7 +47,7 @@ func newTestEnv(t *testing.T, opts ...func(*config.Config)) *testEnv {
 	tmp := t.TempDir()
 	sysconfigPath := filepath.Join(tmp, "sshcast-operator.sysconfig")
 	pubTok, created, err := config.InitSysconfigFile(sysconfigPath)
-	if err != nil || !created || !strings.HasPrefix(pubTok, "sc_op_pub_") {
+	if err != nil || !created || !strings.HasPrefix(pubTok, "sc_op_pub2_") {
 		t.Fatalf("InitSysconfigFile: created=%v pubTok=%q err=%v", created, pubTok, err)
 	}
 
@@ -233,12 +231,55 @@ func (e *testEnv) pollEnrollment(state, pollToken string) (int, map[string]any) 
 	return resp.StatusCode, out
 }
 
-func buildSignedNodeAuthWithRole(t *testing.T, userPub ed25519.PublicKey, userPriv ed25519.PrivateKey, embeddedCert *sshcastv1.UserCert, role sshcastv1.NodeRole, nodeID string) *sshcastv1.NodeAuth {
+func mustGenHybridKey(t *testing.T) ([]byte, *auth.PrivateKey, string) {
 	t.Helper()
-	nodePub, nodePriv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := auth.GenerateHybridKey()
+	if err != nil {
+		t.Fatalf("GenerateHybridKey: %v", err)
+	}
+	pub := priv.PublicKeyBytes()
+	tok, err := auth.FormatUserPubKeyToken(pub)
+	if err != nil {
+		t.Fatalf("FormatUserPubKeyToken: %v", err)
+	}
+	return pub, priv, tok
+}
+
+func makeV2ReqEphBlob(fill byte) []byte {
+	b := bytes.Repeat([]byte{fill}, 1282)
+	b[0] = 0x02
+	b[1] = 0x04
+	return b
+}
+
+func makeV2AppEphBlob(fill byte) []byte {
+	b := bytes.Repeat([]byte{fill}, 1186)
+	b[0] = 0x02
+	b[1] = 0x04
+	return b
+}
+
+func makeV2SigBlob(fill byte) []byte {
+	b := bytes.Repeat([]byte{fill}, auth.V2SigSize)
+	b[0] = auth.AlgHybridP384MlDsa65
+	return b
+}
+
+func buildSignedNodeAuthWithRole(t *testing.T, userPub []byte, userPriv *auth.PrivateKey, embeddedCert *sshcastv1.UserCert, role sshcastv1.NodeRole, nodeID string) *sshcastv1.NodeAuth {
+	t.Helper()
+	var (
+		nodePriv *auth.PrivateKey
+		err      error
+	)
+	if userPriv.IsLegacyEd25519() {
+		nodePriv, err = auth.GenerateEd25519Key()
+	} else {
+		nodePriv, err = auth.GenerateHybridKey()
+	}
 	if err != nil {
 		t.Fatalf("GenerateKey node: %v", err)
 	}
+	nodePub := nodePriv.PublicKeyBytes()
 	now := time.Now().UTC()
 	grant := &sshcastv1.NodeGrant{
 		UserId:           auth.DeriveUserID(userPub),
@@ -266,7 +307,7 @@ func buildSignedNodeAuthWithRole(t *testing.T, userPub ed25519.PublicKey, userPr
 	return nodeAuth
 }
 
-func buildSignedNodeAuth(t *testing.T, userPub ed25519.PublicKey, userPriv ed25519.PrivateKey, embeddedCert *sshcastv1.UserCert) *sshcastv1.NodeAuth {
+func buildSignedNodeAuth(t *testing.T, userPub []byte, userPriv *auth.PrivateKey, embeddedCert *sshcastv1.UserCert) *sshcastv1.NodeAuth {
 	return buildSignedNodeAuthWithRole(t, userPub, userPriv, embeddedCert, sshcastv1.NodeRole_NODE_ROLE_CLIENT, "laptop-test")
 }
 
@@ -316,9 +357,8 @@ func TestConsoleLoginAndKeySigningFlow(t *testing.T) {
 		t.Fatalf("expected portal HTML containing operator pubkey %s, status=%d", pubTok, loginResp.StatusCode)
 	}
 
-	// 4. Sign a user's Ed25519 public key via HTML form POST /console/sign
-	userPub, userPriv, _ := ed25519.GenerateKey(rand.Reader)
-	userPubToken := "sc_pub_" + hex.EncodeToString(userPub)
+	// 4. Sign a user's v2 hybrid public key via HTML form POST /console/sign
+	userPub, userPriv, userPubToken := mustGenHybridKey(t)
 
 	signResp, err := client.PostForm(env.ts.URL+"/console/sign", url.Values{
 		"user_pubkey":  {userPubToken},
@@ -393,8 +433,7 @@ func TestConsoleLoginAndKeySigningFlow(t *testing.T) {
 
 func TestGitHubOAuthAutoApproveMatureUser(t *testing.T) {
 	env := newTestEnv(t)
-	userPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	userPubToken := "sc_pub_" + hex.EncodeToString(userPub)
+	userPub, _, userPubToken := mustGenHybridKey(t)
 
 	state, pollToken, authURL := env.startEnrollment(userPubToken)
 
@@ -448,8 +487,7 @@ func TestGitHubOAuthYoungAccountManualApprovalAndPolicyToggle(t *testing.T) {
 		CreatedAt: time.Now().UTC().Add(-2 * 24 * time.Hour).Format(time.RFC3339),
 	})
 
-	userPub, userPriv, _ := ed25519.GenerateKey(rand.Reader)
-	userPubToken := "sc_pub_" + hex.EncodeToString(userPub)
+	userPub, userPriv, userPubToken := mustGenHybridKey(t)
 
 	state, pollToken, authURL := env.startEnrollment(userPubToken)
 
@@ -542,8 +580,8 @@ func TestGitHubOAuthYoungAccountManualApprovalAndPolicyToggle(t *testing.T) {
 		Login:     "mature-when-disabled",
 		CreatedAt: time.Now().UTC().Add(-365 * 24 * time.Hour).Format(time.RFC3339),
 	})
-	pub2, _, _ := ed25519.GenerateKey(rand.Reader)
-	state2, poll2, authURL2 := env.startEnrollment("sc_pub_" + hex.EncodeToString(pub2))
+	_, _, pub2Token := mustGenHybridKey(t)
+	state2, poll2, authURL2 := env.startEnrollment(pub2Token)
 	r2, err := http.Get(authURL2)
 	if err != nil {
 		t.Fatalf("GET authURL2: %v", err)
@@ -570,7 +608,7 @@ func TestRenewWithExpiredUserCertAndBanEnforcement(t *testing.T) {
 	}
 
 	// Unregistered key -> 403 status=unregistered
-	unregPub, unregPriv, _ := ed25519.GenerateKey(rand.Reader)
+	unregPub, unregPriv, _ := mustGenHybridKey(t)
 	unregAuth := buildSignedNodeAuth(t, unregPub, unregPriv, nil)
 	unregRaw, _ := proto.Marshal(unregAuth)
 	unregPayload, _ := json.Marshal(map[string]string{
@@ -588,8 +626,7 @@ func TestRenewWithExpiredUserCertAndBanEnforcement(t *testing.T) {
 	}
 
 	// Register an active user via GitHub OAuth.
-	userPub, userPriv, _ := ed25519.GenerateKey(rand.Reader)
-	userPubToken := "sc_pub_" + hex.EncodeToString(userPub)
+	userPub, userPriv, userPubToken := mustGenHybridKey(t)
 	state, pollToken, authURL := env.startEnrollment(userPubToken)
 	r, err := http.Get(authURL)
 	if err != nil {
@@ -700,8 +737,7 @@ func TestBannedGitHubUserCannotBypassWithFreshKey(t *testing.T) {
 	})
 
 	// Initial enrollment with key1.
-	key1Pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	key1Token := "sc_pub_" + hex.EncodeToString(key1Pub)
+	_, _, key1Token := mustGenHybridKey(t)
 	state1, poll1, authURL1 := env.startEnrollment(key1Token)
 	r1, err := http.Get(authURL1)
 	if err != nil {
@@ -729,8 +765,7 @@ func TestBannedGitHubUserCannotBypassWithFreshKey(t *testing.T) {
 	_ = banResp.Body.Close()
 
 	// Banned GitHub user generates a brand new key2 and tries to re-enroll!
-	key2Pub, key2Priv, _ := ed25519.GenerateKey(rand.Reader)
-	key2Token := "sc_pub_" + hex.EncodeToString(key2Pub)
+	key2Pub, key2Priv, key2Token := mustGenHybridKey(t)
 	state2, poll2, authURL2 := env.startEnrollment(key2Token)
 
 	r2, err := http.Get(authURL2)
@@ -790,8 +825,7 @@ func TestRecoveryVaultEndpointsAndAccessControl(t *testing.T) {
 	}
 
 	// Register an active user.
-	userPub, userPriv, _ := ed25519.GenerateKey(rand.Reader)
-	userPubToken := "sc_pub_" + hex.EncodeToString(userPub)
+	userPub, userPriv, userPubToken := mustGenHybridKey(t)
 	state, pollToken, authURL := env.startEnrollment(userPubToken)
 	r, err := http.Get(authURL)
 	if err != nil {
@@ -841,7 +875,7 @@ func TestRecoveryVaultEndpointsAndAccessControl(t *testing.T) {
 	upsertPayload, _ := json.Marshal(map[string]any{
 		"node_auth_proto_b64": clientAuthB64,
 		"vault": map[string]any{
-			"version":        1,
+			"version":        2,
 			"kdf_alg":        "scrypt",
 			"kdf_params":     map[string]any{"log_n": 15, "r": 8, "p": 1},
 			"salt_b64":       salt,
@@ -948,8 +982,7 @@ func TestDevicePairingInstantWakeupAndApprove(t *testing.T) {
 	env := newTestEnv(t)
 
 	// 1. Enroll Workstation A (keyA).
-	keyAPub, keyAPriv, _ := ed25519.GenerateKey(rand.Reader)
-	keyAToken := "sc_pub_" + hex.EncodeToString(keyAPub)
+	keyAPub, keyAPriv, keyAToken := mustGenHybridKey(t)
 	stateA, pollA, authURLA := env.startEnrollment(keyAToken)
 	rA, err := http.Get(authURLA)
 	if err != nil {
@@ -969,7 +1002,7 @@ func TestDevicePairingInstantWakeupAndApprove(t *testing.T) {
 	upsertPayload, _ := json.Marshal(map[string]any{
 		"node_auth_proto_b64": clientAuthAB64,
 		"vault": map[string]any{
-			"version":        1,
+			"version":        2,
 			"kdf_alg":        "scrypt",
 			"kdf_params":     map[string]any{"log_n": 15, "r": 8, "p": 1},
 			"salt_b64":       base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x41}, 16)),
@@ -1014,10 +1047,9 @@ func TestDevicePairingInstantWakeupAndApprove(t *testing.T) {
 	time.Sleep(80 * time.Millisecond)
 
 	// 3. Workstation B starts pairing enrollment with a fresh keyB and finishes GitHub OAuth.
-	keyBPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	keyBToken := "sc_pub_" + hex.EncodeToString(keyBPub)
-	nodeBPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	ephBPub := bytes.Repeat([]byte{0x77}, 32)
+	_, _, keyBToken := mustGenHybridKey(t)
+	nodeBPub, _, _ := mustGenHybridKey(t)
+	ephBPub := makeV2ReqEphBlob(0x77)
 	stateB, pollB, authURLB := env.startPairingEnrollment(keyBToken, "macbook-b", "macos", nodeBPub, ephBPub)
 
 	rB, err := http.Get(authURLB)
@@ -1064,10 +1096,10 @@ func TestDevicePairingInstantWakeupAndApprove(t *testing.T) {
 	}
 
 	// 4. Workstation A approves pairing request with encrypted handoff fields.
-	approverEph := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x88}, 32))
-	approverSig := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x89}, 64))
+	approverEph := base64.StdEncoding.EncodeToString(makeV2AppEphBlob(0x88))
+	approverSig := base64.StdEncoding.EncodeToString(makeV2SigBlob(0x89))
 	handoffNonce := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x8a}, 12))
-	encryptedHandoff := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x8b}, 96))
+	encryptedHandoff := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x8b}, 40000))
 	respondBody, _ := json.Marshal(map[string]any{
 		"node_auth_proto_b64":       clientAuthAB64,
 		"pairing_id":                pairingID,
@@ -1097,8 +1129,7 @@ func TestDevicePairingDenyCancelReplaceAndRelayReject(t *testing.T) {
 	env := newTestEnv(t)
 
 	// Enroll Workstation A.
-	keyAPub, keyAPriv, _ := ed25519.GenerateKey(rand.Reader)
-	keyAToken := "sc_pub_" + hex.EncodeToString(keyAPub)
+	keyAPub, keyAPriv, keyAToken := mustGenHybridKey(t)
 	stateA, pollA, authURLA := env.startEnrollment(keyAToken)
 	rA, _ := http.Get(authURLA)
 	_ = rA.Body.Close()
@@ -1128,7 +1159,7 @@ func TestDevicePairingDenyCancelReplaceAndRelayReject(t *testing.T) {
 	upsertPayload, _ := json.Marshal(map[string]any{
 		"node_auth_proto_b64": clientAuthAB64,
 		"vault": map[string]any{
-			"version":        1,
+			"version":        2,
 			"kdf_alg":        "scrypt",
 			"kdf_params":     map[string]any{"log_n": 15, "r": 8, "p": 1},
 			"salt_b64":       base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x11}, 16)),
@@ -1140,9 +1171,9 @@ func TestDevicePairingDenyCancelReplaceAndRelayReject(t *testing.T) {
 	_ = upResp.Body.Close()
 
 	// 1. Deny flow.
-	keyBPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	nodeBPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	stateB, pollB, authURLB := env.startPairingEnrollment("sc_pub_"+hex.EncodeToString(keyBPub), "win-b", "windows", nodeBPub, bytes.Repeat([]byte{0x55}, 32))
+	_, _, keyBToken := mustGenHybridKey(t)
+	nodeBPub, _, _ := mustGenHybridKey(t)
+	stateB, pollB, authURLB := env.startPairingEnrollment(keyBToken, "win-b", "windows", nodeBPub, makeV2ReqEphBlob(0x55))
 	rB, _ := http.Get(authURLB)
 	_ = rB.Body.Close()
 	_, outB := env.pollEnrollment(stateB, pollB)
@@ -1164,9 +1195,9 @@ func TestDevicePairingDenyCancelReplaceAndRelayReject(t *testing.T) {
 	}
 
 	// 2. Cancel flow.
-	keyCPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	nodeCPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	stateC, pollC, authURLC := env.startPairingEnrollment("sc_pub_"+hex.EncodeToString(keyCPub), "linux-c", "linux", nodeCPub, bytes.Repeat([]byte{0x66}, 32))
+	_, _, keyCToken := mustGenHybridKey(t)
+	nodeCPub, _, _ := mustGenHybridKey(t)
+	stateC, pollC, authURLC := env.startPairingEnrollment(keyCToken, "linux-c", "linux", nodeCPub, makeV2ReqEphBlob(0x66))
 	rC, _ := http.Get(authURLC)
 	_ = rC.Body.Close()
 	cancelReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/enroll/cancel", bytes.NewReader([]byte(`{"state":"`+stateC+`"}`)))
@@ -1183,10 +1214,9 @@ func TestDevicePairingDenyCancelReplaceAndRelayReject(t *testing.T) {
 	}
 
 	// 3. Explicit key replacement flow + stale vault cleanup.
-	keyDPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	keyDToken := "sc_pub_" + hex.EncodeToString(keyDPub)
-	nodeDPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	stateD, pollD, authURLD := env.startPairingEnrollment(keyDToken, "linux-d", "linux", nodeDPub, bytes.Repeat([]byte{0x77}, 32))
+	keyDPub, _, keyDToken := mustGenHybridKey(t)
+	nodeDPub, _, _ := mustGenHybridKey(t)
+	stateD, pollD, authURLD := env.startPairingEnrollment(keyDToken, "linux-d", "linux", nodeDPub, makeV2ReqEphBlob(0x77))
 	rD, _ := http.Get(authURLD)
 	_ = rD.Body.Close()
 
@@ -1225,9 +1255,9 @@ func TestDevicePairingDenyCancelReplaceAndRelayReject(t *testing.T) {
 		"status": {"banned"},
 	})
 	_ = banResp.Body.Close()
-	keyEPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	nodeEPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	stateE, pollE, authURLE := env.startPairingEnrollment("sc_pub_"+hex.EncodeToString(keyEPub), "linux-e", "linux", nodeEPub, bytes.Repeat([]byte{0x99}, 32))
+	_, _, keyEToken := mustGenHybridKey(t)
+	nodeEPub, _, _ := mustGenHybridKey(t)
+	stateE, pollE, authURLE := env.startPairingEnrollment(keyEToken, "linux-e", "linux", nodeEPub, makeV2ReqEphBlob(0x99))
 	rE, _ := http.Get(authURLE)
 	_ = rE.Body.Close()
 	if rE.StatusCode != http.StatusForbidden {
@@ -1240,5 +1270,138 @@ func TestDevicePairingDenyCancelReplaceAndRelayReject(t *testing.T) {
 	_ = repBannedResp.Body.Close()
 	if repBannedResp.StatusCode == http.StatusOK {
 		t.Fatalf("banned user must not succeed on /api/v1/enroll/replace")
+	}
+}
+
+func TestLegacyDualCAAndAllowLegacyPolicy(t *testing.T) {
+	legacyOpPriv, err := auth.GenerateEd25519Key()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Key: %v", err)
+	}
+	legacyOpPub := legacyOpPriv.PublicKeyBytes()
+
+	// 1. Default AllowLegacyEd25519=true with dual-CA key:
+	//    v1 user keys get UserCert signed by LegacyOperatorPrivKey;
+	//    v2 user keys get UserCert signed by primary OperatorPrivKey.
+	envDual := newTestEnv(t, func(cfg *config.Config) {
+		cfg.LegacyOperatorPrivKey = legacyOpPriv
+		cfg.LegacyOperatorPubKey = legacyOpPub
+	})
+	adminDual := envDual.adminClient()
+
+	v1Priv, err := auth.GenerateEd25519Key()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Key v1 user: %v", err)
+	}
+	v1Pub := v1Priv.PublicKeyBytes()
+	v1Tok, _ := auth.FormatUserPubKeyToken(v1Pub)
+
+	v2Pub, _, v2Tok := mustGenHybridKey(t)
+
+	for _, tc := range []struct {
+		name       string
+		tok        string
+		wantPub    []byte
+		wantOpPub  []byte
+		wantPrefix string
+	}{
+		{"v1_legacy_user", v1Tok, v1Pub, legacyOpPub, "sc_op_pub_"},
+		{"v2_hybrid_user", v2Tok, v2Pub, envDual.cfg.OperatorPubKey, "sc_op_pub2_"},
+	} {
+		reqBody, _ := json.Marshal(map[string]any{
+			"user_pubkey":  tc.tok,
+			"expires_days": 7,
+		})
+		resp, err := adminDual.Post(envDual.ts.URL+"/console/api/sign", "application/json", bytes.NewReader(reqBody))
+		if err != nil {
+			t.Fatalf("%s /console/api/sign: %v", tc.name, err)
+		}
+		var out struct {
+			OK          bool   `json:"ok"`
+			CertToken   string `json:"cert_token"`
+			OperatorPub string `json:"operator_pubkey"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		if !out.OK || !strings.HasPrefix(out.OperatorPub, tc.wantPrefix) {
+			t.Fatalf("%s unexpected sign output: %+v", tc.name, out)
+		}
+		cert, err := auth.DecodeUserCertToken(out.CertToken)
+		if err != nil {
+			t.Fatalf("%s DecodeUserCertToken: %v", tc.name, err)
+		}
+		if !bytes.Equal(cert.GetOperatorPubkey(), tc.wantOpPub) {
+			t.Fatalf("%s operator pubkey mismatch in cert", tc.name)
+		}
+		if err := auth.VerifyUserCert(cert, tc.wantPub, uint64(time.Now().Unix())); err != nil {
+			t.Fatalf("%s VerifyUserCert: %v", tc.name, err)
+		}
+	}
+
+	// Legacy v1 user can renew and start v1 pairing when AllowLegacyEd25519=true.
+	v1NodeAuth := buildSignedNodeAuth(t, v1Pub, v1Priv, nil)
+	v1RawAuth, _ := proto.Marshal(v1NodeAuth)
+	v1RenewPayload, _ := json.Marshal(map[string]string{
+		"node_auth_proto_b64": base64.StdEncoding.EncodeToString(v1RawAuth),
+	})
+	v1RenewResp, err := http.Post(envDual.ts.URL+"/api/v1/renew", "application/json", bytes.NewReader(v1RenewPayload))
+	if err != nil {
+		t.Fatalf("v1 renew: %v", err)
+	}
+	_ = v1RenewResp.Body.Close()
+	if v1RenewResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 v1 renew when AllowLegacyEd25519=true, got %d", v1RenewResp.StatusCode)
+	}
+
+	// 2. AllowLegacyEd25519=false (Phase 3 strict v2 mode) rejects v1 keys across sign, enroll/start, and renew.
+	envStrict := newTestEnv(t, func(cfg *config.Config) {
+		cfg.AllowLegacyEd25519 = false
+	})
+	adminStrict := envStrict.adminClient()
+
+	signV1Body, _ := json.Marshal(map[string]any{"user_pubkey": v1Tok})
+	signV1Resp, err := adminStrict.Post(envStrict.ts.URL+"/console/api/sign", "application/json", bytes.NewReader(signV1Body))
+	if err != nil {
+		t.Fatalf("strict /console/api/sign: %v", err)
+	}
+	_ = signV1Resp.Body.Close()
+	if signV1Resp.StatusCode == http.StatusOK {
+		t.Fatalf("expected strict operator to reject v1 key in /console/api/sign")
+	}
+
+	startV1Body, _ := json.Marshal(map[string]any{"user_pubkey": v1Tok})
+	startV1Resp, err := http.Post(envStrict.ts.URL+"/api/v1/enroll/start", "application/json", bytes.NewReader(startV1Body))
+	if err != nil {
+		t.Fatalf("strict /api/v1/enroll/start v1 user: %v", err)
+	}
+	_ = startV1Resp.Body.Close()
+	if startV1Resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for v1 user in strict enroll/start, got %d", startV1Resp.StatusCode)
+	}
+
+	// Even with a v2 user key, legacy 32B node key or 32B X25519 eph must be rejected in strict mode.
+	startLegacyEphBody, _ := json.Marshal(map[string]any{
+		"user_pubkey":        v2Tok,
+		"supports_pairing":   true,
+		"node_name":          "v2-node",
+		"node_pubkey_b64":    base64.StdEncoding.EncodeToString(v2Pub),
+		"eph_x25519_pub_b64": base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x12}, 32)),
+	})
+	startLegacyEphResp, err := http.Post(envStrict.ts.URL+"/api/v1/enroll/start", "application/json", bytes.NewReader(startLegacyEphBody))
+	if err != nil {
+		t.Fatalf("strict /api/v1/enroll/start legacy eph: %v", err)
+	}
+	_ = startLegacyEphResp.Body.Close()
+	if startLegacyEphResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 32B X25519 eph in strict mode, got %d", startLegacyEphResp.StatusCode)
+	}
+
+	strictRenewResp, err := http.Post(envStrict.ts.URL+"/api/v1/renew", "application/json", bytes.NewReader(v1RenewPayload))
+	if err != nil {
+		t.Fatalf("strict /api/v1/renew v1: %v", err)
+	}
+	_ = strictRenewResp.Body.Close()
+	if strictRenewResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for v1 renew in strict mode, got %d", strictRenewResp.StatusCode)
 	}
 }

@@ -20,13 +20,14 @@ import (
 	"stingr.net/go/sshcast-operator/internal/config"
 	"stingr.net/go/sshcast-operator/internal/db"
 	"stingr.net/go/sshcast-operator/internal/web"
+	"stingr.net/go/sshcast-proto/pkg/auth"
 )
 
 type cli struct {
 	ConfigFile    kong.ConfigFlag `name:"config" help:"Path to operator.toml configuration file (defaults to /etc/sshcast/operator.toml)." placeholder:"PATH"`
-	Keygen        bool            `name:"keygen" help:"Generate a new Ed25519 operator keypair and print sysconfig + server.toml snippets."`
+	Keygen        bool            `name:"keygen" help:"Generate a new Protocol v2 hybrid operator keypair (P-384 + ML-DSA-65) and print sysconfig + server.toml snippets."`
 	InitSysconfig string          `name:"init-sysconfig" help:"Initialize /etc/sysconfig/sshcast-operator with a new operator key if not yet set." placeholder:"PATH"`
-	PrintPubkey   bool            `name:"print-pubkey" help:"Print the active Operator Public Key (sc_op_pub_...)."`
+	PrintPubkey   bool            `name:"print-pubkey" help:"Print the active Operator Public Key (sc_op_pub2_... / sc_op_pub_...)."`
 	HashPassword  string          `name:"hash-password" help:"Hash a plaintext password using bcrypt for operator.toml."`
 	config.Config `embed:""`
 }
@@ -102,7 +103,11 @@ func main() {
 		if err != nil {
 			log.Fatalf("Invalid operator key: %v", err)
 		}
-		fmt.Printf("%s%x\n", config.OperatorPubPrefix, []byte(pub))
+		tok, err := auth.FormatOperatorPubKeyToken(pub)
+		if err != nil {
+			log.Fatalf("Failed to format operator public key: %v", err)
+		}
+		fmt.Println(tok)
 		return
 	}
 
@@ -111,8 +116,13 @@ func main() {
 		log.Fatalf("Failed to load configuration: %v", err)
 	}
 
-	log.Printf("[sshcast-operator] Operator Public Key: %s (base_path=%s, configured_users=%d, db_path=%s)",
-		cfg.OperatorPubKeyToken(), cfg.BasePath, cfg.UserCount(), cfg.DBPath)
+	if legacyTok := cfg.LegacyOperatorPubKeyToken(); legacyTok != "" {
+		log.Printf("[sshcast-operator] Operator Public Key: %s (legacy dual-CA key: %s, allow_legacy_ed25519=%v, base_path=%s, configured_users=%d, db_path=%s)",
+			cfg.OperatorPubKeyToken(), legacyTok, cfg.AllowLegacyEd25519, cfg.BasePath, cfg.UserCount(), cfg.DBPath)
+	} else {
+		log.Printf("[sshcast-operator] Operator Public Key: %s (allow_legacy_ed25519=%v, base_path=%s, configured_users=%d, db_path=%s)",
+			cfg.OperatorPubKeyToken(), cfg.AllowLegacyEd25519, cfg.BasePath, cfg.UserCount(), cfg.DBPath)
+	}
 
 	sqlDB, queries, err := db.Open(cfg.DBPath)
 	if err != nil {

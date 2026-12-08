@@ -78,6 +78,7 @@ type portalPageData struct {
 	BasePath                string
 	Username                string
 	OperatorPubKey          string
+	LegacyOperatorPubKey    string
 	DefaultExpiresDays      uint64
 	AutoApprove             bool
 	MinGitHubAccountAgeDays uint64
@@ -109,7 +110,9 @@ func NewConsoleServer(cfg *config.Config, queries *db.Queries) *ConsoleServer {
 	salt := make([]byte, 32)
 	_, _ = rand.Read(salt)
 	mac := hmac.New(sha256.New, salt)
-	mac.Write(cfg.OperatorPrivKey)
+	if cfg != nil && cfg.OperatorPrivKey != nil {
+		mac.Write(cfg.OperatorPrivKey.SeedBytes())
+	}
 	cookieKey := mac.Sum(nil)
 
 	s := &ConsoleServer{
@@ -332,6 +335,7 @@ func (s *ConsoleServer) buildPortalData(ctx context.Context, username string) po
 		BasePath:                s.cfg.BasePath,
 		Username:                username,
 		OperatorPubKey:          s.cfg.OperatorPubKeyToken(),
+		LegacyOperatorPubKey:    s.cfg.LegacyOperatorPubKeyToken(),
 		DefaultExpiresDays:      s.cfg.DefaultExpiresDays,
 		AutoApprove:             s.effectiveAutoApprove(ctx),
 		MinGitHubAccountAgeDays: s.cfg.MinGitHubAccountAgeDays,
@@ -431,6 +435,9 @@ func (s *ConsoleServer) handlePortal(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *ConsoleServer) mintUserCert(userPub []byte, userID string, expiresDays uint64, now time.Time) (*sshcastv1.UserCert, string, error) {
+	if auth.IsLegacyEd25519Pubkey(userPub) && !s.cfg.AllowLegacyEd25519 {
+		return nil, "", errors.New("legacy v1 Ed25519 keys are disabled; upgrade to Protocol v2 hybrid keys")
+	}
 	uid := strings.TrimSpace(userID)
 	if uid == "" {
 		uid = auth.DeriveUserID(userPub)
@@ -447,7 +454,11 @@ func (s *ConsoleServer) mintUserCert(userPub []byte, userID string, expiresDays 
 		IssuedAtUnixSec:  nowSec,
 		ExpiresAtUnixSec: expSec,
 	}
-	if err := auth.SignUserCert(cert, s.cfg.OperatorPrivKey); err != nil {
+	signingKey := s.cfg.OperatorPrivKey
+	if auth.IsLegacyEd25519Pubkey(userPub) && s.cfg.LegacyOperatorPrivKey != nil {
+		signingKey = s.cfg.LegacyOperatorPrivKey
+	}
+	if err := auth.SignUserCert(cert, signingKey); err != nil {
 		return nil, "", err
 	}
 	token, err := auth.EncodeUserCertToken(cert)
@@ -461,6 +472,9 @@ func (s *ConsoleServer) signKeyInternal(ctx context.Context, rawUserPub, rawUser
 	userPub, err := config.ParseUserPubKey(rawUserPub)
 	if err != nil {
 		return nil, err
+	}
+	if auth.IsLegacyEd25519Pubkey(userPub) && !s.cfg.AllowLegacyEd25519 {
+		return nil, errors.New("legacy v1 Ed25519 keys are disabled; upgrade to Protocol v2 hybrid keys")
 	}
 	expiresDays := s.cfg.DefaultExpiresDays
 	if strings.TrimSpace(rawExpiresDays) != "" {
@@ -480,7 +494,10 @@ func (s *ConsoleServer) signKeyInternal(ctx context.Context, rawUserPub, rawUser
 		expTime := now.Add(time.Duration(expiresDays) * 24 * time.Hour)
 		expStr = fmt.Sprintf("%s (%d days)", expTime.Format("2006-01-02 15:04:05 UTC"), expiresDays)
 	}
-	canonicalPub := "sc_pub_" + hex.EncodeToString(userPub)
+	canonicalPub, err := auth.FormatUserPubKeyToken(userPub)
+	if err != nil {
+		return nil, err
+	}
 	if s.queries != nil {
 		nowUnix := now.Unix()
 		if _, err := s.queries.UpsertManualUser(ctx, db.UpsertManualUserParams{
@@ -493,11 +510,15 @@ func (s *ConsoleServer) signKeyInternal(ctx context.Context, rawUserPub, rawUser
 			return nil, fmt.Errorf("persist user in sqlite: %w", err)
 		}
 	}
+	opPubTok, err := auth.FormatOperatorPubKeyToken(cert.GetOperatorPubkey())
+	if err != nil || opPubTok == "" {
+		opPubTok = s.cfg.OperatorPubKeyToken()
+	}
 	return &SignedCertResult{
 		CertToken:     token,
 		UserID:        cert.GetUserId(),
 		UserPubKeyHex: canonicalPub,
-		OperatorPub:   s.cfg.OperatorPubKeyToken(),
+		OperatorPub:   opPubTok,
 		IssuedAtStr:   now.Format("2006-01-02 15:04:05 UTC"),
 		ExpiresAtStr:  expStr,
 	}, nil
@@ -755,23 +776,44 @@ func (s *ConsoleServer) handleEnrollStart(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
-	canonicalPub := "sc_pub_" + hex.EncodeToString(userPub)
+	if auth.IsLegacyEd25519Pubkey(userPub) && !s.cfg.AllowLegacyEd25519 {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"error": "legacy v1 Ed25519 keys are disabled; upgrade to Protocol v2 hybrid keys",
+		})
+		return
+	}
+	canonicalPub, err := auth.FormatUserPubKeyToken(userPub)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": err.Error(),
+		})
+		return
+	}
 
 	var nodeNameClean, osNameClean, nodePubCanon, ephPubCanon string
 	if body.SupportsPairing {
 		nodePubBytes, err := decodeBase64Flexible(body.NodePubkeyB64)
-		if err != nil || len(nodePubBytes) != 32 {
+		if err != nil || auth.ParsePublicKeyBytes(nodePubBytes) != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"ok":    false,
-				"error": "invalid node_pubkey_b64 (expected 32 bytes)",
+				"error": "invalid node_pubkey_b64 (expected 2050-byte v2 hybrid or 32-byte legacy Ed25519 key)",
+			})
+			return
+		}
+		if auth.IsLegacyEd25519Pubkey(nodePubBytes) && !s.cfg.AllowLegacyEd25519 {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"ok":    false,
+				"error": "legacy v1 Ed25519 node keys are disabled; upgrade to Protocol v2 hybrid keys",
 			})
 			return
 		}
 		ephPubBytes, err := decodeBase64Flexible(body.EphX25519PubB64)
-		if err != nil || len(ephPubBytes) != 32 {
+		if err != nil || !isValidRequesterPairingEph(ephPubBytes, s.cfg.AllowLegacyEd25519) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"ok":    false,
-				"error": "invalid eph_x25519_pub_b64 (expected 32 bytes)",
+				"error": "invalid eph_x25519_pub_b64 (expected 1282-byte v2 P-384+ML-KEM-768 or 32-byte legacy X25519 key)",
 			})
 			return
 		}
@@ -1157,6 +1199,10 @@ func (s *ConsoleServer) handleGitHubCallback(w http.ResponseWriter, r *http.Requ
 	userPubBytes, err := config.ParseUserPubKey(sess.UserPubkey)
 	if err != nil {
 		s.failOAuthSession(ctx, w, state, "error", "Invalid Public Key", err.Error(), http.StatusBadRequest)
+		return
+	}
+	if auth.IsLegacyEd25519Pubkey(userPubBytes) && !s.cfg.AllowLegacyEd25519 {
+		s.failOAuthSession(ctx, w, state, "error", "Legacy Key Disabled", "Legacy v1 Ed25519 keys are disabled on this operator; upgrade to Protocol v2 hybrid keys.", http.StatusForbidden)
 		return
 	}
 
@@ -2018,15 +2064,15 @@ const portalHTML = `<!DOCTYPE html>
     <div class="card">
       <h2>Sign User Key</h2>
       <p>
-        Paste a user's Ed25519 root public key (<code>sc_pub_...</code> from <code>sshcast-client keygen</code>)
-        to mint an operator-signed <code>UserCert</code> (<code>sc_cert_...</code>) and register the key as active for renewal.
+        Paste a user's Protocol v2 hybrid (P-384 + ML-DSA-65, <code>sc_pub2_...</code>) or legacy Ed25519 (<code>sc_pub_...</code>) root public key
+        from <code>sshcast-client keygen</code> to mint an operator-signed <code>UserCert</code> (<code>sc_cert_...</code>) and register the key as active for renewal.
       </p>
       {{if .ErrorMsg}}
         <div class="alert-err">{{.ErrorMsg}}</div>
       {{end}}
       <form method="POST" action="{{.BasePath}}/sign">
-        <label for="user_pubkey">User Root Public Key (<code>sc_pub_...</code> or 64-char hex)</label>
-        <input id="user_pubkey" name="user_pubkey" type="text" placeholder="sc_pub_..." value="{{.UserPubKeyInput}}" required autofocus />
+        <label for="user_pubkey">User Root Public Key (<code>sc_pub2_...</code> or legacy <code>sc_pub_...</code>)</label>
+        <input id="user_pubkey" name="user_pubkey" type="text" placeholder="sc_pub2_..." value="{{.UserPubKeyInput}}" required autofocus />
         <div class="row">
           <div>
             <label for="user_id">User ID / Label (optional — defaults to <code>sc_u_&lt;keyprefix&gt;</code>)</label>
@@ -2140,6 +2186,15 @@ const portalHTML = `<!DOCTYPE html>
         <span id="op-pubkey">{{.OperatorPubKey}}</span>
         <button type="button" class="btn-secondary" onclick="copyText('op-pubkey', this)">Copy</button>
       </div>
+      {{if .LegacyOperatorPubKey}}
+      <p style="margin-top:0.75rem;">
+        Legacy Ed25519 Dual-CA Operator Public Key (for v1 clients during migration):
+      </p>
+      <div class="code-box">
+        <span id="legacy-op-pubkey">{{.LegacyOperatorPubKey}}</span>
+        <button type="button" class="btn-secondary" onclick="copyText('legacy-op-pubkey', this)">Copy</button>
+      </div>
+      {{end}}
     </div>
   </div>
 

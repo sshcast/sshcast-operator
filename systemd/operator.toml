@@ -21,6 +21,10 @@ default_expires_days = 7
 auto_approve = true
 min_github_account_age_days = 30
 
+# Protocol v2 migration policy: set to false once all workstations/relays have upgraded
+# to reject legacy v1 Ed25519 keys and X25519 pairing (Phase 3 sunset).
+# allow_legacy_ed25519 = true
+
 # GitHub OAuth App credentials (or set SSHCAST_GITHUB_CLIENT_ID / SSHCAST_GITHUB_CLIENT_SECRET in /etc/sysconfig/sshcast-operator)
 # github_client_id = ""
 # github_client_secret = ""

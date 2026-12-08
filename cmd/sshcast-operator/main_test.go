@@ -25,6 +25,7 @@ default_expires_days = 180
 db_path = "` + filepath.Join(tmpDir, "op.db") + `"
 public_url = "https://ops.example.com/"
 auto_approve = false
+allow_legacy_ed25519 = true
 min_github_account_age_days = 45
 
 [[users]]
@@ -47,6 +48,7 @@ bob = "` + pwHash + `"
 		"--config", tomlPath,
 		"--listen", "127.0.0.1:8090",
 		"--base-path", "/admin/",
+		"--no-allow-legacy-ed25519",
 	})
 	if err != nil {
 		t.Fatalf("parser.Parse: %v", err)
@@ -63,6 +65,9 @@ bob = "` + pwHash + `"
 	}
 	if parsed.AutoApprove {
 		t.Fatalf("expected TOML auto_approve=false, got true")
+	}
+	if parsed.AllowLegacyEd25519 {
+		t.Fatalf("expected CLI --no-allow-legacy-ed25519 override to set AllowLegacyEd25519=false")
 	}
 	if parsed.MinGitHubAccountAgeDays != 45 {
 		t.Fatalf("expected TOML min_github_account_age_days 45, got %d", parsed.MinGitHubAccountAgeDays)
