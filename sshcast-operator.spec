@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           sshcast-operator
-Version:        0.1.2
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Operator Console & User Key Signing Authority for Sshcast Swarm
 License:        MIT OR Apache-2.0
@@ -16,7 +16,7 @@ Requires:       systemd
 %description
 Sshcast Operator Console (sshcast-operator) provides web-based user key
 signing (/console/) for autonomous Sshcast coordinator server swarms.
-Coordinator servers only need the operator's Ed25519 public key
+Coordinator servers only need the operator's public key
 (trusted_operator_pubkeys) in /etc/sshcast/server.toml and continue operating
 autonomously without any database dependency.
 
@@ -71,6 +71,9 @@ install -D -m 0600 systemd/sshcast-operator.sysconfig %{buildroot}%{_sysconfdir}
 %attr(0600,root,root) %config(noreplace) %{_sysconfdir}/sysconfig/sshcast-operator
 
 %changelog
+* Tue Dec 08 2026 Paul Komkoff <i@stingr.net> - 0.2.0-1
+- Migrate operator CA signing, pairing validation, and migration policy to Protocol v2 hybrid ECDSA P-384 + ML-DSA-65 / ECDH P-384 + ML-KEM-768 with Phase 2 dual-accept (allow_legacy_ed25519)
+
 * Sun Nov 29 2026 Paul Komkoff <i@stingr.net> - 0.1.2-1
 - Use client-agnostic OAuth callback wording and add popup close button for browser workstation sign-in
 
