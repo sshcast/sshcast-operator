@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -166,6 +167,31 @@ password_hash = "` + pwHash + `"
 	env.ts = httptest.NewServer(srv)
 	t.Cleanup(env.ts.Close)
 	return env
+}
+
+var csrfInputRe = regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
+
+func extractCSRFToken(t *testing.T, htmlBody string) string {
+	t.Helper()
+	m := csrfInputRe.FindStringSubmatch(htmlBody)
+	if len(m) != 2 || m[1] == "" {
+		t.Fatalf("failed to find csrf_token in HTML body")
+	}
+	return m[1]
+}
+
+func (e *testEnv) adminCSRFToken(client *http.Client) string {
+	e.t.Helper()
+	resp, err := client.Get(e.ts.URL + "/console/")
+	if err != nil {
+		e.t.Fatalf("GET /console/ for CSRF token: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		e.t.Fatalf("GET /console/ status=%d", resp.StatusCode)
+	}
+	return extractCSRFToken(e.t, string(body))
 }
 
 func (e *testEnv) adminClient() *http.Client {
@@ -359,8 +385,10 @@ func TestConsoleLoginAndKeySigningFlow(t *testing.T) {
 
 	// 4. Sign a user's v2 hybrid public key via HTML form POST /console/sign
 	userPub, userPriv, userPubToken := mustGenHybridKey(t)
+	csrfTok := extractCSRFToken(t, string(bodyBytes))
 
 	signResp, err := client.PostForm(env.ts.URL+"/console/sign", url.Values{
+		"csrf_token":   {csrfTok},
 		"user_pubkey":  {userPubToken},
 		"user_id":      {"paul"},
 		"expires_days": {"90"},
@@ -539,10 +567,12 @@ func TestGitHubOAuthYoungAccountManualApprovalAndPolicyToggle(t *testing.T) {
 	if !strings.Contains(string(portalBytes), "@young-user") {
 		t.Fatalf("expected @young-user listed on console portal")
 	}
+	csrfTok := extractCSRFToken(t, string(portalBytes))
 
 	approveResp, err := admin.PostForm(env.ts.URL+"/console/users/status", url.Values{
-		"id":     {strconv.FormatInt(dbUser.ID, 10)},
-		"status": {"active"},
+		"csrf_token": {csrfTok},
+		"id":         {strconv.FormatInt(dbUser.ID, 10)},
+		"status":     {"active"},
 	})
 	if err != nil {
 		t.Fatalf("POST /console/users/status: %v", err)
@@ -568,6 +598,7 @@ func TestGitHubOAuthYoungAccountManualApprovalAndPolicyToggle(t *testing.T) {
 
 	// Admin toggles auto_approve=false via /console/settings/auto-approve; mature GitHub user now requires approval.
 	toggleResp, err := admin.PostForm(env.ts.URL+"/console/settings/auto-approve", url.Values{
+		"csrf_token":   {csrfTok},
 		"auto_approve": {"false"},
 	})
 	if err != nil {
@@ -705,8 +736,9 @@ func TestRenewWithExpiredUserCertAndBanEnforcement(t *testing.T) {
 	// Admin bans the user -> renew returns 403 status=banned.
 	admin := env.adminClient()
 	banResp, err := admin.PostForm(env.ts.URL+"/console/users/status", url.Values{
-		"id":     {strconv.FormatInt(dbUser.ID, 10)},
-		"status": {"banned"},
+		"csrf_token": {env.adminCSRFToken(admin)},
+		"id":         {strconv.FormatInt(dbUser.ID, 10)},
+		"status":     {"banned"},
 	})
 	if err != nil {
 		t.Fatalf("ban user: %v", err)
@@ -756,8 +788,9 @@ func TestBannedGitHubUserCannotBypassWithFreshKey(t *testing.T) {
 		t.Fatalf("GetUserByPubkey: %v", err)
 	}
 	banResp, err := admin.PostForm(env.ts.URL+"/console/users/status", url.Values{
-		"id":     {strconv.FormatInt(dbUser.ID, 10)},
-		"status": {"banned"},
+		"csrf_token": {env.adminCSRFToken(admin)},
+		"id":         {strconv.FormatInt(dbUser.ID, 10)},
+		"status":     {"banned"},
 	})
 	if err != nil {
 		t.Fatalf("ban user: %v", err)
@@ -930,8 +963,9 @@ func TestRecoveryVaultEndpointsAndAccessControl(t *testing.T) {
 	admin := env.adminClient()
 	dbUser, _ := env.queries.GetUserByPubkey(t.Context(), userPubToken)
 	banResp, err := admin.PostForm(env.ts.URL+"/console/users/status", url.Values{
-		"id":     {strconv.FormatInt(dbUser.ID, 10)},
-		"status": {"banned"},
+		"csrf_token": {env.adminCSRFToken(admin)},
+		"id":         {strconv.FormatInt(dbUser.ID, 10)},
+		"status":     {"banned"},
 	})
 	if err != nil {
 		t.Fatalf("ban user: %v", err)
@@ -1095,11 +1129,19 @@ func TestDevicePairingInstantWakeupAndApprove(t *testing.T) {
 		t.Fatalf("expected recovery_vault in pairing_required response: %+v", pollOutB)
 	}
 
-	// 4. Workstation A approves pairing request with encrypted handoff fields.
-	approverEph := base64.StdEncoding.EncodeToString(makeV2AppEphBlob(0x88))
-	approverSig := base64.StdEncoding.EncodeToString(makeV2SigBlob(0x89))
-	handoffNonce := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x8a}, 12))
-	encryptedHandoff := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x8b}, 40000))
+	// 4. Workstation A approves pairing request with encrypted handoff fields and valid transcript signature.
+	appEphRaw := makeV2AppEphBlob(0x88)
+	handoffNonceRaw := bytes.Repeat([]byte{0x8a}, 12)
+	encryptedHandoffRaw := bytes.Repeat([]byte{0x8b}, 40000)
+	sigMsg := pairingSignatureMessage(keyAPub, pairingID, appEphRaw, ephBPub, handoffNonceRaw, encryptedHandoffRaw)
+	approverSigRaw, err := keyAPriv.SignMessage(sigMsg)
+	if err != nil {
+		t.Fatalf("SignMessage pairing handoff: %v", err)
+	}
+	approverEph := base64.StdEncoding.EncodeToString(appEphRaw)
+	approverSig := base64.StdEncoding.EncodeToString(approverSigRaw)
+	handoffNonce := base64.StdEncoding.EncodeToString(handoffNonceRaw)
+	encryptedHandoff := base64.StdEncoding.EncodeToString(encryptedHandoffRaw)
 	respondBody, _ := json.Marshal(map[string]any{
 		"node_auth_proto_b64":       clientAuthAB64,
 		"pairing_id":                pairingID,
@@ -1251,8 +1293,9 @@ func TestDevicePairingDenyCancelReplaceAndRelayReject(t *testing.T) {
 	// Banned user cannot call /api/v1/enroll/replace.
 	admin := env.adminClient()
 	banResp, _ := admin.PostForm(env.ts.URL+"/console/users/status", url.Values{
-		"id":     {strconv.FormatInt(dbUser.ID, 10)},
-		"status": {"banned"},
+		"csrf_token": {env.adminCSRFToken(admin)},
+		"id":         {strconv.FormatInt(dbUser.ID, 10)},
+		"status":     {"banned"},
 	})
 	_ = banResp.Body.Close()
 	_, _, keyEToken := mustGenHybridKey(t)

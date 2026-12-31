@@ -253,12 +253,30 @@ func (q *Queries) DeleteExpiredPairingRequests(ctx context.Context, expiresAt in
 	return err
 }
 
+const deleteOAuthSessionsByPubkey = `-- name: DeleteOAuthSessionsByPubkey :exec
+DELETE FROM oauth_sessions WHERE user_pubkey = ?
+`
+
+func (q *Queries) DeleteOAuthSessionsByPubkey(ctx context.Context, userPubkey string) error {
+	_, err := q.db.ExecContext(ctx, deleteOAuthSessionsByPubkey, userPubkey)
+	return err
+}
+
 const deleteRecoveryVaultByUserID = `-- name: DeleteRecoveryVaultByUserID :exec
 DELETE FROM recovery_vaults WHERE user_id = ?
 `
 
 func (q *Queries) DeleteRecoveryVaultByUserID(ctx context.Context, userID int64) error {
 	_, err := q.db.ExecContext(ctx, deleteRecoveryVaultByUserID, userID)
+	return err
+}
+
+const deleteUserByID = `-- name: DeleteUserByID :exec
+DELETE FROM users WHERE id = ?
+`
+
+func (q *Queries) DeleteUserByID(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, deleteUserByID, id)
 	return err
 }
 

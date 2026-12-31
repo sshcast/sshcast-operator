@@ -77,6 +77,7 @@ type userRowView struct {
 type portalPageData struct {
 	BasePath                string
 	Username                string
+	CSRFToken               string
 	OperatorPubKey          string
 	LegacyOperatorPubKey    string
 	DefaultExpiresDays      uint64
@@ -143,9 +144,12 @@ func NewConsoleServer(cfg *config.Config, queries *db.Queries) *ConsoleServer {
 		s.mux.HandleFunc("POST "+prefix+"/api/sign", s.handleSignAPI)
 		s.mux.HandleFunc("POST "+prefix+"/settings/auto-approve", s.handleSetAutoApprove)
 		s.mux.HandleFunc("POST "+prefix+"/users/status", s.handleSetUserStatus)
+		s.mux.HandleFunc("POST "+prefix+"/users/delete", s.handleDeleteUser)
 
 		s.mux.HandleFunc("POST "+prefix+"/api/v1/renew", s.handleRenew)
 		s.mux.HandleFunc("OPTIONS "+prefix+"/api/v1/renew", s.handleRenewOptions)
+		s.mux.HandleFunc("POST "+prefix+"/api/v1/account/delete", s.handleAccountDelete)
+		s.mux.HandleFunc("OPTIONS "+prefix+"/api/v1/account/delete", s.handleRenewOptions)
 		s.mux.HandleFunc("POST "+prefix+"/api/v1/recovery-vault", s.handleRecoveryVaultUpsert)
 		s.mux.HandleFunc("OPTIONS "+prefix+"/api/v1/recovery-vault", s.handleRenewOptions)
 		s.mux.HandleFunc("POST "+prefix+"/api/v1/recovery-vault/status", s.handleRecoveryVaultStatus)
@@ -169,6 +173,60 @@ func NewConsoleServer(cfg *config.Config, queries *db.Queries) *ConsoleServer {
 	}
 
 	return s
+}
+
+// CleanupExpired removes expired OAuth sessions and pairing requests from SQLite.
+func (s *ConsoleServer) CleanupExpired(ctx context.Context, nowUnix int64) {
+	if s.queries == nil {
+		return
+	}
+	_ = s.queries.DeleteExpiredOAuthSessions(ctx, nowUnix)
+	_ = s.queries.DeleteExpiredPairingRequests(ctx, nowUnix)
+}
+
+// StartCleanupLoop runs CleanupExpired immediately and then on interval until ctx is canceled.
+func (s *ConsoleServer) StartCleanupLoop(ctx context.Context, interval time.Duration) {
+	s.CleanupExpired(ctx, time.Now().UTC().Unix())
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case t := <-ticker.C:
+			s.CleanupExpired(ctx, t.UTC().Unix())
+		}
+	}
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0]), "https")
+}
+
+func (s *ConsoleServer) csrfTokenForSession(sessionCookieValue string) string {
+	mac := hmac.New(sha256.New, s.cookieKey)
+	mac.Write([]byte("csrf:"))
+	mac.Write([]byte(sessionCookieValue))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (s *ConsoleServer) csrfTokenForRequest(r *http.Request) string {
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil || c.Value == "" {
+		return ""
+	}
+	return s.csrfTokenForSession(c.Value)
+}
+
+func (s *ConsoleServer) verifyCSRFToken(r *http.Request, token string) bool {
+	expected := s.csrfTokenForRequest(r)
+	if expected == "" || token == "" {
+		return false
+	}
+	return hmac.Equal([]byte(token), []byte(expected))
 }
 
 func (s *ConsoleServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -330,10 +388,11 @@ func formatUnixUTC(ts int64, zeroLabel string) string {
 	return time.Unix(ts, 0).UTC().Format("2006-01-02 15:04 UTC")
 }
 
-func (s *ConsoleServer) buildPortalData(ctx context.Context, username string) portalPageData {
+func (s *ConsoleServer) buildPortalData(ctx context.Context, username, csrfToken string) portalPageData {
 	data := portalPageData{
 		BasePath:                s.cfg.BasePath,
 		Username:                username,
+		CSRFToken:               csrfToken,
 		OperatorPubKey:          s.cfg.OperatorPubKeyToken(),
 		LegacyOperatorPubKey:    s.cfg.LegacyOperatorPubKeyToken(),
 		DefaultExpiresDays:      s.cfg.DefaultExpiresDays,
@@ -406,6 +465,7 @@ func (s *ConsoleServer) handleLoginPost(w http.ResponseWriter, r *http.Request) 
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		Expires:  expiresAt,
 	})
@@ -413,11 +473,20 @@ func (s *ConsoleServer) handleLoginPost(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *ConsoleServer) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form data", http.StatusBadRequest)
+		return
+	}
+	if !s.verifyCSRFToken(r, r.FormValue("csrf_token")) {
+		http.Error(w, "invalid CSRF token", http.StatusForbidden)
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -431,7 +500,7 @@ func (s *ConsoleServer) handlePortal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = s.portalTmpl.Execute(w, s.buildPortalData(r.Context(), user))
+	_ = s.portalTmpl.Execute(w, s.buildPortalData(r.Context(), user, s.csrfTokenForRequest(r)))
 }
 
 func (s *ConsoleServer) mintUserCert(userPub []byte, userID string, expiresDays uint64, now time.Time) (*sshcastv1.UserCert, string, error) {
@@ -538,12 +607,16 @@ func (s *ConsoleServer) handleSignForm(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form data", http.StatusBadRequest)
 		return
 	}
+	if !s.verifyCSRFToken(r, r.FormValue("csrf_token")) {
+		http.Error(w, "invalid CSRF token", http.StatusForbidden)
+		return
+	}
 	pubIn := strings.TrimSpace(r.FormValue("user_pubkey"))
 	uidIn := strings.TrimSpace(r.FormValue("user_id"))
 	daysIn := strings.TrimSpace(r.FormValue("expires_days"))
 
 	res, err := s.signKeyInternal(r.Context(), pubIn, uidIn, daysIn)
-	data := s.buildPortalData(r.Context(), user)
+	data := s.buildPortalData(r.Context(), user, s.csrfTokenForRequest(r))
 	data.UserPubKeyInput = pubIn
 	data.UserIDInput = uidIn
 	data.ExpiresDaysInput = daysIn
@@ -612,6 +685,10 @@ func (s *ConsoleServer) handleSetAutoApprove(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "bad form data", http.StatusBadRequest)
 		return
 	}
+	if !s.verifyCSRFToken(r, r.FormValue("csrf_token")) {
+		http.Error(w, "invalid CSRF token", http.StatusForbidden)
+		return
+	}
 	raw := strings.ToLower(strings.TrimSpace(r.FormValue("auto_approve")))
 	var val string
 	switch raw {
@@ -647,6 +724,10 @@ func (s *ConsoleServer) handleSetUserStatus(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "bad form data", http.StatusBadRequest)
 		return
 	}
+	if !s.verifyCSRFToken(r, r.FormValue("csrf_token")) {
+		http.Error(w, "invalid CSRF token", http.StatusForbidden)
+		return
+	}
 	idStr := strings.TrimSpace(r.FormValue("id"))
 	id, err := strconv.ParseInt(idStr, 10, 64)
 	if err != nil || id <= 0 {
@@ -672,6 +753,51 @@ func (s *ConsoleServer) handleSetUserStatus(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "failed to update user status", http.StatusInternalServerError)
 		return
 	}
+	http.Redirect(w, r, s.cfg.BasePath+"/", http.StatusSeeOther)
+}
+
+func (s *ConsoleServer) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.verifySessionRequest(r); !ok {
+		http.Redirect(w, r, s.cfg.BasePath+"/login", http.StatusFound)
+		return
+	}
+	if s.queries == nil {
+		http.Error(w, "database not initialized", http.StatusServiceUnavailable)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form data", http.StatusBadRequest)
+		return
+	}
+	if !s.verifyCSRFToken(r, r.FormValue("csrf_token")) {
+		http.Error(w, "invalid CSRF token", http.StatusForbidden)
+		return
+	}
+	idStr := strings.TrimSpace(r.FormValue("id"))
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || id <= 0 {
+		http.Error(w, "invalid user id", http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+	user, err := s.queries.GetUserByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "user not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, "failed to query user", http.StatusInternalServerError)
+		return
+	}
+	if err := s.queries.DeleteOAuthSessionsByPubkey(ctx, user.UserPubkey); err != nil {
+		http.Error(w, "failed to delete user oauth sessions", http.StatusInternalServerError)
+		return
+	}
+	if err := s.queries.DeleteUserByID(ctx, user.ID); err != nil {
+		http.Error(w, "failed to delete user", http.StatusInternalServerError)
+		return
+	}
+	s.notifyPairingWaiters(user.UserPubkey)
 	http.Redirect(w, r, s.cfg.BasePath+"/", http.StatusSeeOther)
 }
 
@@ -2034,6 +2160,7 @@ const portalHTML = `<!DOCTYPE html>
       <div class="header-right">
         <span>Signed in as <strong>{{.Username}}</strong></span>
         <form method="POST" action="{{.BasePath}}/logout" style="margin:0;">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}" />
           <button type="submit" class="btn-secondary">Sign Out</button>
         </form>
       </div>
@@ -2055,6 +2182,7 @@ const portalHTML = `<!DOCTYPE html>
           <span>GitHub OAuth: <strong>{{if .GitHubConfigured}}Configured{{else}}Not Configured{{end}}</strong></span>
         </div>
         <form method="POST" action="{{.BasePath}}/settings/auto-approve" style="margin:0;">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}" />
           <input type="hidden" name="auto_approve" value="{{if .AutoApprove}}false{{else}}true{{end}}" />
           <button type="submit" class="btn-secondary">{{if .AutoApprove}}Disable Auto-Approve{{else}}Enable Auto-Approve{{end}}</button>
         </form>
@@ -2071,6 +2199,7 @@ const portalHTML = `<!DOCTYPE html>
         <div class="alert-err">{{.ErrorMsg}}</div>
       {{end}}
       <form method="POST" action="{{.BasePath}}/sign">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}" />
         <label for="user_pubkey">User Root Public Key (<code>sc_pub2_...</code> or legacy <code>sc_pub_...</code>)</label>
         <input id="user_pubkey" name="user_pubkey" type="text" placeholder="sc_pub2_..." value="{{.UserPubKeyInput}}" required autofocus />
         <div class="row">
@@ -2142,28 +2271,37 @@ const portalHTML = `<!DOCTYPE html>
                 <div class="actions">
                   {{if eq .Status "pending"}}
                     <form method="POST" action="{{$.BasePath}}/users/status">
+                      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}" />
                       <input type="hidden" name="id" value="{{.ID}}" />
                       <input type="hidden" name="status" value="active" />
                       <button type="submit" class="btn-ok">Approve</button>
                     </form>
                     <form method="POST" action="{{$.BasePath}}/users/status">
+                      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}" />
                       <input type="hidden" name="id" value="{{.ID}}" />
                       <input type="hidden" name="status" value="banned" />
                       <button type="submit" class="btn-danger">Ban</button>
                     </form>
                   {{else if eq .Status "active"}}
                     <form method="POST" action="{{$.BasePath}}/users/status">
+                      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}" />
                       <input type="hidden" name="id" value="{{.ID}}" />
                       <input type="hidden" name="status" value="banned" />
                       <button type="submit" class="btn-danger">Ban</button>
                     </form>
                   {{else if eq .Status "banned"}}
                     <form method="POST" action="{{$.BasePath}}/users/status">
+                      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}" />
                       <input type="hidden" name="id" value="{{.ID}}" />
                       <input type="hidden" name="status" value="active" />
                       <button type="submit" class="btn-ok">Unban</button>
                     </form>
                   {{end}}
+                  <form method="POST" action="{{$.BasePath}}/users/delete">
+                    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}" />
+                    <input type="hidden" name="id" value="{{.ID}}" />
+                    <button type="submit" class="btn-danger" onclick="return confirm('Delete this user and all associated vault/pairing records?');">Delete</button>
+                  </form>
                 </div>
               </td>
             </tr>

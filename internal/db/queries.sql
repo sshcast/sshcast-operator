@@ -186,3 +186,9 @@ RETURNING *;
 
 -- name: DeleteExpiredPairingRequests :exec
 DELETE FROM pairing_requests WHERE expires_at <= ?;
+
+-- name: DeleteUserByID :exec
+DELETE FROM users WHERE id = ?;
+
+-- name: DeleteOAuthSessionsByPubkey :exec
+DELETE FROM oauth_sessions WHERE user_pubkey = ?;

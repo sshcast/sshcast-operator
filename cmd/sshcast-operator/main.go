@@ -133,6 +133,10 @@ func main() {
 	}()
 
 	consoleSrv := web.NewConsoleServer(cfg, queries)
+	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
+	defer cleanupCancel()
+	go consoleSrv.StartCleanupLoop(cleanupCtx, 10*time.Minute)
+
 	httpServer := &http.Server{
 		Handler:           consoleSrv,
 		ReadHeaderTimeout: 10 * time.Second,

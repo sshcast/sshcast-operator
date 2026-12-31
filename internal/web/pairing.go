@@ -1,6 +1,7 @@
 package web
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
@@ -83,6 +84,16 @@ func (s *ConsoleServer) authenticateNodeRequest(
 	r *http.Request,
 	nodeAuthProtoB64 string,
 	requiredRole sshcastv1.NodeRole,
+) (db.User, *sshcastv1.NodeGrant, time.Time, bool) {
+	return s.authenticateNodeRequestWithOptions(w, r, nodeAuthProtoB64, requiredRole, true)
+}
+
+func (s *ConsoleServer) authenticateNodeRequestWithOptions(
+	w http.ResponseWriter,
+	r *http.Request,
+	nodeAuthProtoB64 string,
+	requiredRole sshcastv1.NodeRole,
+	requireActive bool,
 ) (db.User, *sshcastv1.NodeGrant, time.Time, bool) {
 	if s.queries == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
@@ -167,16 +178,156 @@ func (s *ConsoleServer) authenticateNodeRequest(
 		return db.User{}, nil, time.Time{}, false
 	}
 
-	if user.Status != "active" {
-		writeJSON(w, http.StatusForbidden, map[string]any{
-			"ok":     false,
-			"status": user.Status,
-			"error":  fmt.Sprintf("user status is %s", user.Status),
-		})
-		return db.User{}, nil, time.Time{}, false
+	if requireActive {
+		if user.Status != "active" {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"ok":     false,
+				"status": user.Status,
+				"error":  fmt.Sprintf("user status is %s", user.Status),
+			})
+			return db.User{}, nil, time.Time{}, false
+		}
+	} else {
+		if user.Status == "banned" {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"ok":     false,
+				"status": "banned",
+				"error":  "suspended accounts cannot be self-deleted; contact privacy@sshcast.net",
+			})
+			return db.User{}, nil, time.Time{}, false
+		}
+		if user.Status != "active" && user.Status != "pending" {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"ok":     false,
+				"status": user.Status,
+				"error":  fmt.Sprintf("user status is %s", user.Status),
+			})
+			return db.User{}, nil, time.Time{}, false
+		}
 	}
 
 	return user, grant, now, true
+}
+
+func appendU32BE(buf []byte, v uint32) []byte {
+	return append(buf, byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+}
+
+func pairingSignatureMessage(userPubkey []byte, pairingID string, appEph, reqEph, nonce, ct []byte) []byte {
+	ctHash := sha256.Sum256(ct)
+	if len(userPubkey) == 32 && len(appEph) == 32 && len(reqEph) == 32 {
+		const domain = "sshcast-pair-sig-v1\x00"
+		msg := make([]byte, 0, len(domain)+len(pairingID)+len(appEph)+len(reqEph)+len(nonce)+len(ctHash))
+		msg = append(msg, domain...)
+		msg = append(msg, pairingID...)
+		msg = append(msg, appEph...)
+		msg = append(msg, reqEph...)
+		msg = append(msg, nonce...)
+		msg = append(msg, ctHash[:]...)
+		return msg
+	}
+	const domain = "sshcast-pair-sig-v2\x00"
+	msg := make([]byte, 0, len(domain)+12+len(pairingID)+len(appEph)+len(reqEph)+len(nonce)+len(ctHash))
+	msg = append(msg, domain...)
+	msg = appendU32BE(msg, uint32(len(pairingID)))
+	msg = append(msg, pairingID...)
+	msg = appendU32BE(msg, uint32(len(appEph)))
+	msg = append(msg, appEph...)
+	msg = appendU32BE(msg, uint32(len(reqEph)))
+	msg = append(msg, reqEph...)
+	msg = append(msg, nonce...)
+	msg = append(msg, ctHash[:]...)
+	return msg
+}
+
+func (s *ConsoleServer) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
+	setCORSHeaders(w, "POST, OPTIONS")
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
+	var body struct {
+		NodeAuthProtoB64 string `json:"node_auth_proto_b64"`
+		TimestampUnixMs  uint64 `json:"timestamp_unix_ms"`
+		NonceB64         string `json:"nonce_b64"`
+		UserSignatureB64 string `json:"user_signature_b64"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": "invalid JSON body",
+		})
+		return
+	}
+
+	user, grant, now, ok := s.authenticateNodeRequestWithOptions(w, r, body.NodeAuthProtoB64, sshcastv1.NodeRole_NODE_ROLE_CLIENT, false)
+	if !ok {
+		return
+	}
+
+	nowMs := uint64(now.UnixMilli())
+	var skew uint64
+	if body.TimestampUnixMs >= nowMs {
+		skew = body.TimestampUnixMs - nowMs
+	} else {
+		skew = nowMs - body.TimestampUnixMs
+	}
+	if body.TimestampUnixMs == 0 || skew > auth.DefaultMaxClockSkewMs {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"ok":    false,
+			"error": "timestamp outside allowed clock skew window",
+		})
+		return
+	}
+
+	nonce, err := decodeBase64Flexible(body.NonceB64)
+	if err != nil || len(nonce) < 16 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":    false,
+			"error": "invalid nonce_b64 (expected at least 16 bytes)",
+		})
+		return
+	}
+
+	userSig, err := decodeBase64Flexible(body.UserSignatureB64)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"error": "missing or invalid user_signature_b64",
+		})
+		return
+	}
+
+	msg := auth.CanonicalDeleteAccountBytes(grant.GetUserPubkey(), body.TimestampUnixMs, nonce)
+	if err := auth.VerifySignatureBytes(grant.GetUserPubkey(), msg, userSig); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("user root signature verification failed: %v", err),
+		})
+		return
+	}
+
+	ctx := r.Context()
+	if err := s.queries.DeleteOAuthSessionsByPubkey(ctx, user.UserPubkey); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":    false,
+			"error": "failed to delete oauth sessions",
+		})
+		return
+	}
+	if err := s.queries.DeleteUserByID(ctx, user.ID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":    false,
+			"error": "failed to delete user account",
+		})
+		return
+	}
+
+	s.notifyPairingWaiters(user.UserPubkey)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"deleted": true,
+		"user_id": user.UserID,
+	})
 }
 
 func validateRecoveryVaultJSON(v *recoveryVaultJSON) (string, error) {
@@ -559,15 +710,21 @@ func (s *ConsoleServer) handlePairingRespond(w http.ResponseWriter, r *http.Requ
 			})
 			return
 		}
-		if reqEphBytes, reqErr := decodeBase64Flexible(req.EphX25519PubB64); reqErr == nil {
-			if (len(reqEphBytes) == v2RequesterPairingEphSz && len(ephPub) != v2ApproverPairingEphSz) ||
-				(len(reqEphBytes) == 32 && len(ephPub) != 32) {
-				writeJSON(w, http.StatusBadRequest, map[string]any{
-					"ok":    false,
-					"error": "approver ephemeral KEM version does not match requester ephemeral key",
-				})
-				return
-			}
+		reqEphBytes, reqErr := decodeBase64Flexible(req.EphX25519PubB64)
+		if reqErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"ok":    false,
+				"error": "stored requester ephemeral key is invalid",
+			})
+			return
+		}
+		if (len(reqEphBytes) == v2RequesterPairingEphSz && len(ephPub) != v2ApproverPairingEphSz) ||
+			(len(reqEphBytes) == 32 && len(ephPub) != 32) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "approver ephemeral KEM version does not match requester ephemeral key",
+			})
+			return
 		}
 		sig, err := decodeBase64Flexible(body.ApproverSignatureB64)
 		if err != nil || !isValidPairingSignature(sig, s.cfg.AllowLegacyEd25519) {
@@ -590,6 +747,15 @@ func (s *ConsoleServer) handlePairingRespond(w http.ResponseWriter, r *http.Requ
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"ok":    false,
 				"error": "invalid encrypted_handoff_b64 (expected 16..131072 bytes)",
+			})
+			return
+		}
+
+		sigMsg := pairingSignatureMessage(grant.GetUserPubkey(), pairingID, ephPub, reqEphBytes, nonce, ct)
+		if err := auth.VerifySignatureBytes(grant.GetUserPubkey(), sigMsg, sig); err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"ok":    false,
+				"error": fmt.Sprintf("approver signature verification failed: %v", err),
 			})
 			return
 		}

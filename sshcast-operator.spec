@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           sshcast-operator
-Version:        0.2.1
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Operator Console & User Key Signing Authority for Sshcast Swarm
 License:        MIT OR Apache-2.0
@@ -71,6 +71,9 @@ install -D -m 0600 systemd/sshcast-operator.sysconfig %{buildroot}%{_sysconfdir}
 %attr(0600,root,root) %config(noreplace) %{_sysconfdir}/sysconfig/sshcast-operator
 
 %changelog
+* Thu Dec 31 2026 Paul Komkoff <i@stingr.net> - 0.3.0-1
+- Add self-service account deletion API, cryptographic pairing approver signature verification, admin CSRF/Secure-cookie hardening, user deletion button, and periodic expired-row cleanup
+
 * Tue Dec 08 2026 Paul Komkoff <i@stingr.net> - 0.2.1-1
 - Lower minimum Go version to 1.26.0 (via cloudflare/circl ML-DSA-65 in sshcast-proto v0.2.1) for Fedora Copr compatibility
 
